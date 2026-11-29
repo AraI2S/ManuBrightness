@@ -1,6 +1,6 @@
 @echo off
 setlocal
-rem ManuBrightness v7.0.2 - start a console-free background tray process.
+rem ManuBrightness v7.0.3 - start a console-free background tray process.
 rem Main.cmd may appear briefly, but its window must close automatically.
 rem The background ManuBrightness process is NOT tied to this terminal.
 set "PS_EXE=%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"

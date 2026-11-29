@@ -1,4 +1,4 @@
-﻿# ManuBrightness v7.0.2 - Windows-native source edition (High-DPI UI)
+﻿# ManuBrightness v7.0.3 - Windows-native source edition (Custom tray icon)
 # Windows 10/11 + built-in Windows PowerShell 5.1 / .NET Framework.
 # No AutoHotkey, Python, third-party DLL, or precompiled binary is required.
 # All code is plain text. C# below is compiled in memory at startup by Add-Type.
@@ -7,6 +7,8 @@
 # stays alive in the system tray after the launcher exits.
 # DPI awareness is initialized before WinForms creates any UI windows,
 # preventing Windows bitmap-upscaling the tooltip and tray context menu.
+# Optional Icon.png (or Icon) is loaded without holding the file open.
+# Tray icon reload and DPI maintenance never alter the brightness state.
 #
 # The Daily and Film math, config migration, hotkeys, and Gamma Ramp guard are
 # ported from the tested ManuBrightness v6.1.3 AutoHotkey script.
@@ -97,6 +99,27 @@ namespace ManuBrightness.Native
         [DllImport("user32.dll", SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
         internal static extern bool SetProcessDPIAware();
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        internal static extern IntPtr FindWindow(string className, string windowName);
+
+        [DllImport("user32.dll")]
+        internal static extern uint GetDpiForWindow(IntPtr window);
+
+        [DllImport("user32.dll")]
+        internal static extern int GetSystemMetricsForDpi(int index, uint dpi);
+
+        [DllImport("user32.dll")]
+        internal static extern int GetSystemMetrics(int index);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        internal static extern IntPtr CreateIconFromResourceEx([In] byte[] resource,
+            uint size, [MarshalAs(UnmanagedType.Bool)] bool icon, uint version,
+            int width, int height, uint flags);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        internal static extern bool DestroyIcon(IntPtr icon);
 
         [DllImport("gdi32.dll", SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
@@ -457,6 +480,257 @@ namespace ManuBrightness.Native
         }
     }
 
+    // Reusable PNG tray icon loader. It is deliberately independent of application
+    // modes, hotkeys, brightness state and the Gamma Ramp watchdog.
+    internal sealed class CustomTrayIcon : IDisposable
+    {
+        private readonly NotifyIcon tray;
+        private readonly string directory;
+        private readonly System.Windows.Forms.Timer dpiTimer;
+        private byte[] sourcePng; // last successfully loaded file; never hold a file open
+        private Icon ownedIcon;  // wrapper around the HICON owned by this class
+        private IntPtr ownedHandle;
+        private int lastAttemptSize;
+        private bool disposed;
+
+        internal CustomTrayIcon(NotifyIcon target, string root)
+        {
+            tray = target;
+            directory = root;
+            dpiTimer = new System.Windows.Forms.Timer();
+            dpiTimer.Interval = 2000;
+            dpiTimer.Tick += delegate(object sender, EventArgs e) { RefreshDpi(); };
+            dpiTimer.Start();
+        }
+
+        // Use the primary notification area's actual DPI, not the mouse pointer
+        // or the DPI of the application's invisible hotkey window.
+        private static int TrayPixelSize()
+        {
+            const int SM_CXSMICON = 49;
+            const int SM_CYSMICON = 50;
+            try
+            {
+                IntPtr taskbar = Win32.FindWindow("Shell_TrayWnd", null);
+                uint dpi = taskbar == IntPtr.Zero ? 0 : Win32.GetDpiForWindow(taskbar);
+                if (dpi != 0)
+                {
+                    int width = Win32.GetSystemMetricsForDpi(SM_CXSMICON, dpi);
+                    int height = Win32.GetSystemMetricsForDpi(SM_CYSMICON, dpi);
+                    if (width > 0 && height > 0)
+                        return Math.Min(256, Math.Max(width, height));
+                }
+            }
+            catch (EntryPointNotFoundException) { } // older Windows 10 builds
+            int fallback = Math.Max(Win32.GetSystemMetrics(SM_CXSMICON),
+                                    Win32.GetSystemMetrics(SM_CYSMICON));
+            return fallback > 0 ? Math.Min(256, fallback) : 16;
+        }
+
+        // Only genuine absence triggers the alternate name/default. Permission,
+        // sharing and decoding failures must retain the last known-good icon.
+        private static byte[] ReadIfPresent(string path)
+        {
+            try { return File.ReadAllBytes(path); }
+            catch (FileNotFoundException) { return null; }
+            catch (DirectoryNotFoundException) { return null; }
+        }
+
+        internal string Reload()
+        {
+            try
+            {
+                byte[] candidate = ReadIfPresent(Path.Combine(directory, "Icon.png"));
+                if (candidate == null)
+                    candidate = ReadIfPresent(Path.Combine(directory, "Icon"));
+
+                if (candidate == null)
+                {
+                    if (ownedIcon != null) Replace(null, IntPtr.Zero);
+                    sourcePng = null;
+                    lastAttemptSize = 0;
+                    return "未找到自定义图标，使用默认图标";
+                }
+
+                int size = TrayPixelSize();
+                RenderAndReplace(candidate, size);
+                // Commit the source only after the new icon is fully constructed
+                // and assigned. A corrupt replacement cannot poison DPI refresh.
+                sourcePng = candidate;
+                lastAttemptSize = size;
+                return "图标已重新加载";
+            }
+            catch (Exception)
+            {
+                return "图标加载失败，已保留原图标";
+            }
+        }
+
+        private void RefreshDpi()
+        {
+            if (disposed || sourcePng == null) return;
+            try
+            {
+                int size = TrayPixelSize();
+                if (size == lastAttemptSize) return;
+                // Retry a failed rendering only on a further size change or
+                // explicit Reload, not continuously every two seconds.
+                lastAttemptSize = size;
+                RenderAndReplace(sourcePng, size);
+            }
+            catch (Exception) { /* retain the last valid icon */ }
+        }
+
+        // Render directly from the original PNG to the target pixel dimensions.
+        // Preserve alpha, retain the full image, and center rectangular artwork
+        // on a transparent square without stretching or cropping.
+        private static Bitmap Render(byte[] png, int size)
+        {
+            using (MemoryStream stream = new MemoryStream(png, false))
+            using (Image image = Image.FromStream(stream, false, true))
+            {
+                if (image.RawFormat.Guid != System.Drawing.Imaging.ImageFormat.Png.Guid)
+                    throw new InvalidDataException("Custom tray icon must be a PNG image.");
+
+                Bitmap bitmap = new Bitmap(size, size,
+                    System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+                try
+                {
+                    double scale = (double)size / Math.Max(image.Width, image.Height);
+                    // Round only the final physical pixel dimensions.
+                    int width = Math.Max(1, (int)Math.Round(image.Width * scale));
+                    int height = Math.Max(1, (int)Math.Round(image.Height * scale));
+                    using (Graphics graphics = Graphics.FromImage(bitmap))
+                    using (System.Drawing.Imaging.ImageAttributes attributes =
+                        new System.Drawing.Imaging.ImageAttributes())
+                    {
+                        graphics.Clear(Color.Transparent);
+                        graphics.CompositingMode = System.Drawing.Drawing2D.CompositingMode.SourceCopy;
+                        graphics.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
+                        graphics.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.HighQuality;
+                        attributes.SetWrapMode(System.Drawing.Drawing2D.WrapMode.TileFlipXY);
+                        Rectangle bounds = new Rectangle((size - width) / 2,
+                            (size - height) / 2, width, height);
+                        graphics.DrawImage(image, bounds, 0, 0, image.Width, image.Height,
+                            GraphicsUnit.Pixel, attributes);
+                    }
+                    return bitmap;
+                }
+                catch
+                {
+                    bitmap.Dispose();
+                    throw;
+                }
+            }
+        }
+
+        // RT_ICON DIB: 32-bit BGRA with per-pixel alpha and a 1-bit AND mask.
+        // Unlike color-key conversion, this also preserves translucent edges.
+        // Windows consumes the resource directly; no ICO file is ever written.
+        private static byte[] IconResource(Bitmap bitmap)
+        {
+            int size = bitmap.Width;
+            int maskStride = ((size + 31) / 32) * 4;
+            byte[] mask = new byte[maskStride * size];
+            using (MemoryStream data = new MemoryStream())
+            using (BinaryWriter writer = new BinaryWriter(data))
+            {
+                writer.Write(40);      // BITMAPINFOHEADER size
+                writer.Write(size);
+                writer.Write(size * 2); // XOR + AND heights
+                writer.Write((ushort)1);
+                writer.Write((ushort)32);
+                writer.Write(0);       // BI_RGB
+                writer.Write(0);       // biSizeImage may be zero for BI_RGB
+                writer.Write(0); writer.Write(0); // resolution
+                writer.Write(0); writer.Write(0); // palette
+
+                // Both DIBs are bottom-up. Transparent pixels get a zero RGB
+                // value, and their corresponding AND bits are set to one.
+                for (int row = 0; row < size; row++)
+                {
+                    int y = size - 1 - row;
+                    for (int x = 0; x < size; x++)
+                    {
+                        Color pixel = bitmap.GetPixel(x, y);
+                        bool clear = pixel.A == 0;
+                        writer.Write(clear ? (byte)0 : pixel.B);
+                        writer.Write(clear ? (byte)0 : pixel.G);
+                        writer.Write(clear ? (byte)0 : pixel.R);
+                        writer.Write(pixel.A);
+                        if (clear)
+                            mask[row * maskStride + x / 8] |= (byte)(0x80 >> (x % 8));
+                    }
+                }
+                writer.Write(mask);
+                writer.Flush();
+                return data.ToArray();
+            }
+        }
+
+        private void RenderAndReplace(byte[] png, int size)
+        {
+            byte[] resource;
+            using (Bitmap bitmap = Render(png, size))
+                resource = IconResource(bitmap);
+
+            IntPtr handle = Win32.CreateIconFromResourceEx(resource, (uint)resource.Length,
+                true, 0x00030000, size, size, 0);
+            if (handle == IntPtr.Zero)
+                throw new InvalidOperationException("Windows could not create the tray icon.");
+
+            Icon icon = null;
+            try
+            {
+                // FromHandle does not take ownership. Retain our HICON until
+                // after NotifyIcon has switched away from it or been disposed.
+                icon = Icon.FromHandle(handle);
+                Replace(icon, handle);
+            }
+            catch
+            {
+                if (icon != null) icon.Dispose();
+                Win32.DestroyIcon(handle);
+                throw;
+            }
+        }
+
+        private void Replace(Icon icon, IntPtr handle)
+        {
+            Icon previous = ownedIcon;
+            IntPtr previousHandle = ownedHandle;
+            try { tray.Icon = icon ?? SystemIcons.Application; }
+            catch
+            {
+                // Keep the prior icon if assignment itself fails.
+                tray.Icon = previous ?? SystemIcons.Application;
+                throw;
+            }
+            ownedIcon = icon;
+            ownedHandle = handle;
+            Release(previous, previousHandle);
+        }
+
+        private static void Release(Icon icon, IntPtr handle)
+        {
+            try { if (icon != null) icon.Dispose(); }
+            finally { if (handle != IntPtr.Zero) Win32.DestroyIcon(handle); }
+        }
+
+        // The caller disposes NotifyIcon first, so it can no longer use HICON.
+        public void Dispose()
+        {
+            if (disposed) return;
+            disposed = true;
+            dpiTimer.Stop();
+            dpiTimer.Dispose();
+            sourcePng = null;
+            Release(ownedIcon, ownedHandle);
+            ownedIcon = null;
+            ownedHandle = IntPtr.Zero;
+        }
+    }
+
     internal sealed class BrightnessApp : ApplicationContext
     {
         private readonly string configFile;
@@ -466,6 +740,7 @@ namespace ManuBrightness.Native
         private readonly System.Windows.Forms.Timer tipTimer;
         private readonly TipWindow tip;
         private readonly NotifyIcon tray;
+        private readonly CustomTrayIcon customIcon;
         private readonly ContextMenuStrip menu;
 
         private double level;
@@ -507,7 +782,7 @@ namespace ManuBrightness.Native
             };
 
             menu = new ContextMenuStrip();
-            ToolStripMenuItem status = new ToolStripMenuItem("ManuBrightness v7.0.2");
+            ToolStripMenuItem status = new ToolStripMenuItem("ManuBrightness v7.0.3");
             status.Enabled = false;
             menu.Items.Add(status);
             menu.Items.Add(new ToolStripSeparator());
@@ -521,14 +796,20 @@ namespace ManuBrightness.Native
             switchMode.Click += delegate(object sender, EventArgs e) { SwitchMode(); };
             menu.Items.Add(switchMode);
             menu.Items.Add(new ToolStripSeparator());
+            ToolStripMenuItem reloadIcon = new ToolStripMenuItem("重新加载图标");
+            reloadIcon.Click += delegate(object sender, EventArgs e) { Tip(customIcon.Reload()); };
+            menu.Items.Add(reloadIcon);
+            menu.Items.Add(new ToolStripSeparator());
             ToolStripMenuItem exit = new ToolStripMenuItem("退出（保留当前画面映射）");
             exit.Click += delegate(object sender, EventArgs e) { ExitThread(); };
             menu.Items.Add(exit);
 
             tray = new NotifyIcon();
             tray.Icon = SystemIcons.Application;
-            tray.Text = "ManuBrightness v7.0.2";
+            tray.Text = "ManuBrightness v7.0.3";
             tray.ContextMenuStrip = menu;
+            customIcon = new CustomTrayIcon(tray, directory);
+            customIcon.Reload(); // missing/invalid file cannot prevent startup
             tray.Visible = true;
             tray.DoubleClick += delegate(object sender, EventArgs e)
             {
@@ -716,6 +997,7 @@ namespace ManuBrightness.Native
             tipTimer.Stop();
             tray.Visible = false;
             tray.Dispose();
+            customIcon.Dispose();
             menu.Dispose();
             hotkeys.Dispose();
             tip.Dispose();
@@ -763,7 +1045,7 @@ catch {
         Add-Type -AssemblyName System.Windows.Forms -ErrorAction SilentlyContinue
         $details = $_.Exception.ToString()
         [System.Windows.Forms.MessageBox]::Show(
-            "ManuBrightness v7.0.2 could not start.`r`n`r`n" + $details,
+            "ManuBrightness v7.0.3 could not start.`r`n`r`n" + $details,
             'ManuBrightness - startup error',
             [System.Windows.Forms.MessageBoxButtons]::OK,
             [System.Windows.Forms.MessageBoxIcon]::Error
