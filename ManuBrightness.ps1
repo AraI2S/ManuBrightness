@@ -1,4 +1,4 @@
-﻿# ManuBrightness v7.0.3 - Windows-native source edition (Custom tray icon)
+﻿# ManuBrightness v7.0.4 - Windows-native source edition (Reliable brightness tip)
 # Windows 10/11 + built-in Windows PowerShell 5.1 / .NET Framework.
 # No AutoHotkey, Python, third-party DLL, or precompiled binary is required.
 # All code is plain text. C# below is compiled in memory at startup by Add-Type.
@@ -9,6 +9,8 @@
 # preventing Windows bitmap-upscaling the tooltip and tray context menu.
 # Optional Icon.png (or Icon) is loaded without holding the file open.
 # Tray icon reload and DPI maintenance never alter the brightness state.
+# The brightness tip is positioned by cursor coordinates, not visibility,
+# and is explicitly shown and raised without activation on every request.
 #
 # The Daily and Film math, config migration, hotkeys, and Gamma Ramp guard are
 # ported from the tested ManuBrightness v6.1.3 AutoHotkey script.
@@ -86,6 +88,23 @@ namespace ManuBrightness.Native
 
         [DllImport("user32.dll", SetLastError = true)]
         internal static extern int ReleaseDC(IntPtr window, IntPtr dc);
+
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct POINT
+        {
+            internal int X;
+            internal int Y;
+        }
+
+        // Cursor coordinates remain available even while its image is hidden.
+        [DllImport("user32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        internal static extern bool GetCursorPos(out POINT point);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        internal static extern bool SetWindowPos(IntPtr window, IntPtr insertAfter,
+            int x, int y, int width, int height, uint flags);
 
         // DPI mode must be set before WinForms creates any HWND; this process
         // is the headless PowerShell child, not the short-lived CMD launcher.
@@ -278,6 +297,13 @@ namespace ManuBrightness.Native
     internal sealed class TipWindow : Form
     {
         private readonly Label message;
+        private Point? lastCursorPosition;
+        private static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
+        private const uint SWP_NOSIZE = 0x0001;
+        private const uint SWP_NOMOVE = 0x0002;
+        private const uint SWP_NOACTIVATE = 0x0010;
+        private const uint SWP_SHOWWINDOW = 0x0040;
+        private const uint SWP_NOOWNERZORDER = 0x0200;
 
         internal TipWindow()
         {
@@ -312,6 +338,23 @@ namespace ManuBrightness.Native
             }
         }
 
+        private Point GetTipAnchor()
+        {
+            // Do not inspect cursor visibility or change the cursor itself.
+            // GetCursorPos reports the position independently of its image.
+            Win32.POINT point;
+            if (Win32.GetCursorPos(out point))
+            {
+                lastCursorPosition = new Point(point.X, point.Y);
+                return lastCursorPosition.Value;
+            }
+
+            // A failed coordinate query must not suppress the tip.
+            if (lastCursorPosition.HasValue) return lastCursorPosition.Value;
+            Rectangle bounds = Screen.PrimaryScreen.WorkingArea;
+            return new Point(bounds.Left + bounds.Width / 2, bounds.Top + bounds.Height / 2);
+        }
+
         internal void Display(string text)
         {
             message.Text = text;
@@ -322,14 +365,26 @@ namespace ManuBrightness.Native
             Size = new Size(measured.Width + (int)Math.Ceiling(24 * scale),
                             measured.Height + (int)Math.Ceiling(14 * scale));
 
-            Point cursor = Cursor.Position;
+            Point cursor = GetTipAnchor();
             Rectangle available = Screen.FromPoint(cursor).WorkingArea;
             int x = Math.Min(cursor.X + (int)Math.Ceiling(14 * scale), available.Right - Width);
             int y = Math.Min(cursor.Y + (int)Math.Ceiling(21 * scale), available.Bottom - Height);
             Location = new Point(Math.Max(available.Left, x), Math.Max(available.Top, y));
 
+            // Keep WinForms visibility state in sync for the existing Hide timer.
             if (!Visible) Show();
-            else Invalidate();
+
+            // TopMost alone does not raise an already visible form above other
+            // topmost windows. Fullscreen apps can cover it while hiding the
+            // cursor. Explicitly reassert the tip's Z-order on EVERY request,
+            // including repeated hotkeys and updates while the tip is visible.
+            // Never activate the tip or reorder its owner.
+            Win32.SetWindowPos(Handle, HWND_TOPMOST, 0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER);
+
+            // Paint the text and its child control now, not only at a later
+            // WM_PAINT. The existing 700 ms timer starts after Display returns.
+            Refresh();
         }
     }
 
@@ -782,7 +837,7 @@ namespace ManuBrightness.Native
             };
 
             menu = new ContextMenuStrip();
-            ToolStripMenuItem status = new ToolStripMenuItem("ManuBrightness v7.0.3");
+            ToolStripMenuItem status = new ToolStripMenuItem("ManuBrightness v7.0.4");
             status.Enabled = false;
             menu.Items.Add(status);
             menu.Items.Add(new ToolStripSeparator());
@@ -806,7 +861,7 @@ namespace ManuBrightness.Native
 
             tray = new NotifyIcon();
             tray.Icon = SystemIcons.Application;
-            tray.Text = "ManuBrightness v7.0.3";
+            tray.Text = "ManuBrightness v7.0.4";
             tray.ContextMenuStrip = menu;
             customIcon = new CustomTrayIcon(tray, directory);
             customIcon.Reload(); // missing/invalid file cannot prevent startup
@@ -1045,7 +1100,7 @@ catch {
         Add-Type -AssemblyName System.Windows.Forms -ErrorAction SilentlyContinue
         $details = $_.Exception.ToString()
         [System.Windows.Forms.MessageBox]::Show(
-            "ManuBrightness v7.0.3 could not start.`r`n`r`n" + $details,
+            "ManuBrightness v7.0.4 could not start.`r`n`r`n" + $details,
             'ManuBrightness - startup error',
             [System.Windows.Forms.MessageBoxButtons]::OK,
             [System.Windows.Forms.MessageBoxIcon]::Error
